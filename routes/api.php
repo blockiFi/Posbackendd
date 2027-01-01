@@ -105,6 +105,7 @@ Route::middleware( ['auth:sanctum' ])->group(function () {
 
         Route::post('/business/sales/upload_reciept', [SalesController::class, 'uploadReciept']);
         Route::post('/business/sales/get_reciept', [SalesController::class, 'getSalesReceipts']);
+        Route::post('/business/sales/get_photos', [SalesController::class, 'getSalePhotos']);
         Route::post('/business/sales/edit_sale_date', [SalesController::class, 'editSaleDate']);
         Route::post('/business/sales/reverse_latest_sale', [SalesController::class, 'reverseLatestSale']);
         Route::post('/business/dispenser/reset', [DispenserController::class, 'resetDispenser']);

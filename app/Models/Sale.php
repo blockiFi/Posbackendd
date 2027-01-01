@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Sale extends Model
 {
@@ -47,5 +48,11 @@ class Sale extends Model
     public function Supply() : BelongsTo
     {
         return $this->belongsTo(Supply::class);
+    }
+
+    /** Meter photos the sale was recorded from. */
+    public function photos(): HasMany
+    {
+        return $this->hasMany(SalePhoto::class);
     }
 }

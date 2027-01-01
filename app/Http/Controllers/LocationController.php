@@ -35,14 +35,7 @@ class LocationController extends Controller
 
         if ($withDispenser == 'price') {
             $locations = Location::where('business_id', '=', $request->business_id)->get();
-            foreach ($locations as $key => $location) {
-                $price = Price::where([['location_id', '=', $location->id], ['active', '=', 'true']])->first();
-                if ($price) {
-                    $locations[$key]['active_price'] = $price->price;
-                } else {
-                    $locations[$key]['active_price'] = 0;
-                }
-            }
+            $this->attachActivePrices($locations);
             $business['locations'] = $locations;
             $response['data'] = $business;
 
@@ -69,6 +62,20 @@ class LocationController extends Controller
         return response()->json($response, 200);
     }
 
+    /** Sets active_price on each location from one query instead of one per location. */
+    private function attachActivePrices($locations): void
+    {
+        $ids = $locations->pluck('id')->map(fn ($id) => (string) $id)->all();
+        $prices = $ids === []
+            ? collect()
+            : Price::whereIn('location_id', $ids)->where('active', '=', 'true')->orderBy('id')->get()
+                ->groupBy(fn ($p) => (string) $p->location_id);
+        foreach ($locations as $key => $location) {
+            $price = $prices->get((string) $location->id)?->first();
+            $locations[$key]['active_price'] = $price ? $price->price : 0;
+        }
+    }
+
     public function getBusinessLocationsWithPrice(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -88,14 +95,7 @@ class LocationController extends Controller
 
         $business = Business::find($request->business_id);
         $locations = Location::where('business_id', '=', $request->business_id)->get();
-        foreach ($locations as $key => $location) {
-            $price = Price::where([['location_id', '=', $location->id], ['active', '=', 'true']])->first();
-            if ($price) {
-                $locations[$key]['active_price'] = $price->price;
-            } else {
-                $locations[$key]['active_price'] = 0;
-            }
-        }
+        $this->attachActivePrices($locations);
         $business['locations'] = $locations;
 
         return response()->json(['data' => $business], 200);

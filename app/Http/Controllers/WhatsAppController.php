@@ -13,6 +13,8 @@ use App\Models\Dispenser;
 use App\Models\Business;
 use App\Models\Business_User;
 use App\Models\Sale;
+use App\Models\SalePhoto;
+use App\Services\SalePhotoService;
 use App\Models\Supply;
 use App\Models\Price;
 use App\Support\TankInventoryResolver;
@@ -310,6 +312,9 @@ class WhatsAppController extends Controller
                 return;
             }
 
+            // Keep the photo until the sale is saved, then it's linked to the sale.
+            $this->conversationService->setContextValue($session, 'closing_photo_path', $imagePath);
+
             // Store extracted data
             $this->conversationService->setContextValue($session, 'closing_kg', $extractedData[0]);
             $this->conversationService->setContextValue($session, 'closing_sales', $extractedData[1]);
@@ -321,11 +326,10 @@ class WhatsAppController extends Controller
                 "✅ Image processed successfully!\n\n📊 Extracted values:\n• Closing KG: {$extractedData[0]}\n• Closing Sales: ₦" . number_format($extractedData[1], 2) . "\n\n📅 Please enter the sales date (format: YYYY-MM-DD)\nExample: " . date('Y-m-d')
             );
 
-            // Clean up temp file
-            if (file_exists($imagePath)) {
+        } catch (\Exception $e) {
+            if (isset($imagePath) && file_exists($imagePath)) {
                 unlink($imagePath);
             }
-        } catch (\Exception $e) {
             Log::error('Image Processing Error', [
                 'error' => $e->getMessage(),
                 'phone' => $phoneNumber
@@ -702,6 +706,11 @@ class WhatsAppController extends Controller
             $sales->supply_id = $supply?->id;
             $sales->status = 'confirmed';
             $sales->save();
+
+            $photoPath = $this->conversationService->getContextValue($session, 'closing_photo_path');
+            if ($photoPath) {
+                app(SalePhotoService::class)->storeLocalFile($sales, $photoPath, SalePhoto::KIND_CLOSING, (int) $user->id, 'whatsapp');
+            }
 
             // Update tank level (inventory lives on tanks, not dispensers)
             TankInventoryResolver::deductLevelForDispenser($dispenser, (float) $sales->kg_quantity);

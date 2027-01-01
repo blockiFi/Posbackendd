@@ -20,6 +20,8 @@ use App\Exceptions\AddSaleValidationFailure;
 use App\Http\Requests\AddSalesRequest;
 use App\Http\Requests\GetSalesGroupedByWeeksRequest;
 use App\Services\AddSaleService;
+use App\Services\SalePhotoService;
+use App\Models\SalePhoto;
 use App\Services\SalesGroupedAnalyticsService;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\DB;
@@ -182,9 +184,14 @@ public function getProfit($sales = []) {
     $Profit = 0;
 
     if(count($sales) != 0 ){
-        
+        // Load every supply these sales draw from in one query instead of one per sale.
+        $supplyIds = collect($sales)->pluck('supply_id')->filter()->unique()->values();
+        $suppliesById = $supplyIds->isEmpty()
+            ? collect()
+            : Supply::whereIn('id', $supplyIds)->get()->keyBy('id');
+
         foreach($sales as $key => $sale){
-        $supply = Supply::find($sale->supply_id);
+        $supply = $sale->supply_id ? $suppliesById->get($sale->supply_id) : null;
 
         $unitPrice = $supply ? $supply->unitCost() : 1.0;
         $cost = $unitPrice * $sale->kg_quantity;
@@ -244,41 +251,106 @@ public function getProfit($sales = []) {
     } else {
         $locations = $locationsQuery->get();
     }
-  foreach($locations as $key => $location){
-    $sales = Sale::where([['business_id' , '=' , $request->business_id] , ['location_id' , '=' , $location->id]])->get();
-    $totalSaleData  =  $this->getProfit($sales);
-    $CurrentMonthSales = Sale::where([['business_id' , '=' , $request->business_id] , 
-    ['location_id' , '=' , $location->id]])->whereBetween('sales_date', 
-    [
-        Carbon::now()->startOfMonth(), 
-        Carbon::now()->endOfMonth()
-    ])->get();
-    $CurrentMonthSalesData  =  $this->getProfit($CurrentMonthSales);
-    
-    
-    //get  supplies 
-    $supply = Supply::where([['business_id' , '=' , $request->business_id] , ['location_id' , '=' , $location->id] , ['sold' ,'=' , '1']])->get();
-    //  sum  excess kg
-    $excessKg = 0;
-    $excessPorifit = 0;
-    foreach($supply as $sup){
-        $excessKg = $excessKg + $sup->excess_kg;
-        $profit = $sup->excess_kg * $sup->unitCost();
-        $excessPorifit = $excessPorifit + $profit;
+  $response['data'] = $this->buildSalesBreakdown($request->business_id, $locations);
+  return response()->json($response ,200);
+}
+
+/**
+ * Totals for the dashboard: all-time and this month's sales and profit per
+ * location, plus excess kg from closed supplies. Sums run in SQL (one query
+ * per period for every location) and the result is cached until a sale or
+ * supply in the business changes.
+ */
+private function buildSalesBreakdown($businessId, $locations)
+{
+    if ($locations->isEmpty()) {
+        return $locations;
     }
 
-    $locations[$key]['totalSales'] = $totalSaleData['totalSales'];
-    $locations[$key]['totalProfit'] = $totalSaleData['profit'];
-    $locations[$key]["totalSalesData"] = $totalSaleData;
-    $locations[$key]["currentMonthSalesData"] = $CurrentMonthSalesData;
-    $locations[$key]["totalExcessKg"] = $excessKg;
-    $locations[$key]["totalExcessProfit"] = $excessPorifit;
+    $locationIds = $locations->pluck('id')->map(fn ($id) => (string) $id)->values()->all();
+    $monthStart = Carbon::now()->startOfMonth();
+    $monthEnd = Carbon::now()->endOfMonth();
 
-    
-  }
-  
-  $response['data'] =$locations;
-return response()->json($response ,200);
+    $cacheKey = \App\Support\SalesCache::key($businessId, 'breakdown', [$locationIds, $monthStart->format('Y-m')]);
+    $totals = \Illuminate\Support\Facades\Cache::remember($cacheKey, now()->addMinutes(10), function () use ($businessId, $locationIds, $monthStart, $monthEnd) {
+        $allTime = $this->salesTotalsByLocation($businessId, $locationIds);
+        $currentMonth = $this->salesTotalsByLocation($businessId, $locationIds, $monthStart, $monthEnd);
+
+        $excess = [];
+        $soldSupplies = Supply::where('business_id', '=', (string) $businessId)
+            ->whereIn('location_id', $locationIds)
+            ->where('sold', '=', '1')
+            ->get();
+        foreach ($soldSupplies as $sup) {
+            $loc = (string) $sup->location_id;
+            $excess[$loc] ??= ['kg' => 0, 'profit' => 0];
+            $excess[$loc]['kg'] += $sup->excess_kg;
+            $excess[$loc]['profit'] += $sup->excess_kg * $sup->unitCost();
+        }
+
+        return ['allTime' => $allTime, 'currentMonth' => $currentMonth, 'excess' => $excess];
+    });
+
+    $empty = ['totalSales' => 0, 'Number of Days' => 0, 'totalKg' => 0, 'profit' => 0];
+    foreach ($locations as $key => $location) {
+        $id = (string) $location->id;
+        $totalSaleData = $totals['allTime'][$id] ?? $empty;
+        $locations[$key]['totalSales'] = $totalSaleData['totalSales'];
+        $locations[$key]['totalProfit'] = $totalSaleData['profit'];
+        $locations[$key]['totalSalesData'] = $totalSaleData;
+        $locations[$key]['currentMonthSalesData'] = $totals['currentMonth'][$id] ?? $empty;
+        $locations[$key]['totalExcessKg'] = $totals['excess'][$id]['kg'] ?? 0;
+        $locations[$key]['totalExcessProfit'] = $totals['excess'][$id]['profit'] ?? 0;
+    }
+
+    return $locations;
+}
+
+/**
+ * Same figures as getProfit(), summed in the database and grouped by location.
+ * Unit cost follows Supply::unitCost(); a sale with no supply costs 1.0 per unit
+ * as in getProfit().
+ *
+ * @return array<string, array{totalSales: float, 'Number of Days': int, totalKg: float, profit: float}>
+ */
+private function salesTotalsByLocation($businessId, array $locationIds, $from = null, $to = null): array
+{
+    if ($locationIds === []) {
+        return [];
+    }
+
+    $unitCost = "CASE"
+        ." WHEN su.id IS NULL THEN 1.0"
+        ." WHEN su.unlimited = 1 AND su.unit_cost IS NOT NULL AND su.unit_cost <> '' THEN su.unit_cost * 1.0"
+        ." WHEN su.quantity * 1.0 > 0 THEN (su.amount * 1.0) / (su.quantity * 1.0)"
+        ." ELSE 0 END";
+
+    $query = DB::table('sales as sa')
+        ->leftJoin('supplies as su', 'su.id', '=', 'sa.supply_id')
+        ->where('sa.business_id', '=', (string) $businessId)
+        ->whereIn('sa.location_id', $locationIds)
+        ->groupBy('sa.location_id')
+        ->selectRaw('sa.location_id as location_id')
+        ->selectRaw('COUNT(*) as days')
+        ->selectRaw('SUM(sa.amount * 1.0) as total_sales')
+        ->selectRaw('SUM(sa.kg_quantity * 1.0) as total_kg')
+        ->selectRaw("SUM((sa.amount * 1.0) - (($unitCost) * (sa.kg_quantity * 1.0))) as profit");
+
+    if ($from !== null) {
+        $query->whereBetween('sa.sales_date', [$from, $to]);
+    }
+
+    $out = [];
+    foreach ($query->get() as $row) {
+        $out[(string) $row->location_id] = [
+            'totalSales' => (float) $row->total_sales,
+            'Number of Days' => (int) $row->days,
+            'totalKg' => (float) $row->total_kg,
+            'profit' => (float) $row->profit,
+        ];
+    }
+
+    return $out;
 }
 public function getLocationSales(Request $request , $dispenser = null ){
     $validator = Validator::make($request->all(), [
@@ -384,10 +456,12 @@ return response()->json($response ,200);
             }
         }
 
+        $userId = Auth::user()->id;
+
         try {
-            app(AddSaleService::class)->add(array_merge(
-                $request->validated(),
-                ['user_id' => Auth::user()->id]
+            $sale = app(AddSaleService::class)->add(array_merge(
+                collect($request->validated())->except(['closing_photo', 'opening_photo'])->all(),
+                ['user_id' => $userId]
             ));
         } catch (AddSaleValidationFailure $e) {
             return response()->json([
@@ -397,7 +471,23 @@ return response()->json($response ,200);
             ], $e->status);
         }
 
-        return response()->json(['message' => 'Sales Added Successfully!!!'], 200);
+        // Keep the meter photos the figures came from, linked to the saved sale.
+        $photos = app(SalePhotoService::class);
+        $stored = [];
+        foreach (['closing_photo' => SalePhoto::KIND_CLOSING, 'opening_photo' => SalePhoto::KIND_OPENING] as $field => $kind) {
+            if ($request->hasFile($field)) {
+                $photo = $photos->storeUpload($sale, $request->file($field), $kind, (int) $userId);
+                if ($photo) {
+                    $stored[] = $photo;
+                }
+            }
+        }
+
+        return response()->json([
+            'message' => 'Sales Added Successfully!!!',
+            'sale_id' => $sale->id,
+            'photos' => $stored,
+        ], 200);
     }
 public function  uploadReciept(Request $request){
     $validator = Validator::make($request->all(), [
@@ -473,6 +563,27 @@ public function getSalesReceipts(Request $request){
   $receipt = Sale_Reciept::where("sales_id" , "=" , $request->sales_id)->get();
             $response['data'] = $receipt;
             return response()->json($response ,200);
+}
+
+public function getSalePhotos(Request $request){
+    $validator = Validator::make($request->all(), [
+        "business_id" => "required|exists:businesses,id",
+        "sales_id" => "required|exists:sales,id",
+    ]);
+
+    if ($validator->fails()) {
+        return response()->json(['code' => 400, 'errors' => $validator->messages()->all()], 400);
+    }
+    if ($denied = $this->denyUnlessCanAccessBusiness($request)) {
+        return $denied;
+    }
+    if ($denied = $this->denyUnlessCanAccessSaleForUser($request->sales_id)) {
+        return $denied;
+    }
+
+    return response()->json([
+        'data' => SalePhoto::where('sale_id', $request->sales_id)->orderBy('id')->get(),
+    ], 200);
 }
 
 public function confirmSales(Request $request){
@@ -670,6 +781,8 @@ public function editSaleDate(Request $request)
                     }
                     $reciept->delete();
                 }
+
+                app(SalePhotoService::class)->deleteForSale($sale);
 
                 $sale->delete();
 
