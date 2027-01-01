@@ -39,6 +39,9 @@ class AddSalesRequest extends FormRequest
             'closing_kg' => ['required', 'numeric'],
             'sales_date' => ['required', 'date'],
             'override_price' => ['sometimes', 'boolean'],
+            // Optional meter photos the figures were read from (multipart). Stored and linked to the sale.
+            'closing_photo' => ['sometimes', 'nullable', 'file', 'image', 'mimes:jpeg,png,jpg,webp', 'max:8192'],
+            'opening_photo' => ['sometimes', 'nullable', 'file', 'image', 'mimes:jpeg,png,jpg,webp', 'max:8192'],
         ];
     }
 

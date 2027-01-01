@@ -117,7 +117,31 @@ class DispenserController extends Controller
         return response()->json($response ,200); 
     }
     public function getDispensers($location_id){
-        return Dispenser::where([['location_id' , '=' , $location_id ] , ['active' , '=' , '1']])->with(['Tank', 'Sales' ,'Sales.Price'])->get();
+        $dispensers = Dispenser::where([['location_id' , '=' , (string) $location_id ] , ['active' , '=' , '1']])->with(['Tank'])->get();
+        return $this->withLatestSale($dispensers);
+    }
+
+    /**
+     * The app only reads each dispenser's last sale since its meter reset (closing
+     * meter readings, and whether opening readings are needed). Attach just that
+     * sale as `sales` instead of the dispenser's whole sales history.
+     */
+    private function withLatestSale($dispensers)
+    {
+        foreach ($dispensers as $dispenser) {
+            $query = Sale::where('location_id', '=', (string) $dispenser->location_id)
+                ->where('dispenser_id', '=', (string) $dispenser->id)
+                ->with('Price')
+                ->orderBy('sales_date', 'desc')
+                ->orderBy('id', 'desc');
+            if ($dispenser->meter_reset_at) {
+                $query->where('created_at', '>', $dispenser->meter_reset_at);
+            }
+            $latest = $query->first();
+            $dispenser->setRelation('Sales', $latest ? collect([$latest]) : collect());
+        }
+
+        return $dispensers;
     }
     public function setDispenserActive(Request $request){
         $validator = Validator::make($request->all(), [
@@ -362,7 +386,8 @@ class DispenserController extends Controller
 
     public function getAllBusinessDispensers(){
         $business = Auth::user()->Business()->with('Business')->first()['Business'];
-        $dispensers = Dispenser::where('business_id' , '=' , $business->id)->with(['Location', 'Tank', 'Sales' ,'Sales.Price'])->get();
+        $dispensers = Dispenser::where('business_id' , '=' , (string) $business->id)->with(['Location', 'Tank'])->get();
+        $dispensers = $this->withLatestSale($dispensers);
         $response['data'] = $dispensers;
         return response()->json($response ,200); 
     }

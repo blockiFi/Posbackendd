@@ -50,6 +50,12 @@ class Supply extends Model
         return $this->hasOne(Sale::class)->orderBy('sales_date', 'desc');
     }
 
+    /** Last sale by date, eager-loadable for many supplies in one query. */
+    public function LatestSale(): HasOne
+    {
+        return $this->hasOne(Sale::class)->ofMany(['sales_date' => 'max', 'id' => 'max']);
+    }
+
     public function isUnlimited(): bool
     {
         return (bool) $this->unlimited;
